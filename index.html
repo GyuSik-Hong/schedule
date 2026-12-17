@@ -118,6 +118,7 @@ td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:center}
       <button class="tab" data-tab="leave">연차</button>
     </div>
     <button class="btn sub" id="btnAuth">🔒 관리자 로그인</button>
+    <button class="btn sub admin" id="btnSync">🔄 최신 불러오기</button>
     <button class="btn sub admin" id="btnSet">⚙️ 환경설정</button>
   </div>
 </header>
@@ -273,42 +274,94 @@ const ADMIN_PW='0810';
 const def=()=>({name:'토마토약국',dayHours:8,
   staff:[['약사1','pharm'],['약사2','pharm'],['직원1','staff'],['직원2','staff'],['직원3','staff']].map((n,i)=>({id:uid(),name:n[0],group:n[1],color:COLORS[i]})),
   shifts:[],grants:[],leaves:[]});
-let D, PUB=null, LOCAL=null, grp='pharm';
-try{LOCAL=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+/* 데이터의 기준(원본)은 GitHub의 data.json 하나뿐입니다.
+   PUB=GitHub에 올라간 최신 내용, BASE=그 파일의 버전(sha). 브라우저 저장본은 "게시 전 임시 수정"일 뿐이며
+   BASE가 현재 GitHub 버전과 같을 때만 사용합니다(다른 기기에서 게시되면 폐기 → 항상 최신 기준으로 수정). */
+let D, PUB=null, BASE=null, grp='pharm';
 const clone=o=>JSON.parse(JSON.stringify(o));
 const gOf=s=>s.group||'staff';
 const gs=()=>D.staff.filter(s=>gOf(s)===grp);
 const GNAME={pharm:'약사',staff:'직원'};
-function pick(){ D=admin?(LOCAL||(PUB&&clone(PUB))||def()):(PUB||LOCAL||def()); }
-const save=()=>{LOCAL=D;try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){toast('임시 저장 실패: 브라우저 저장공간을 확인하세요')};pubBar()};
+const readDraft=()=>{try{return JSON.parse(localStorage.getItem(KEY))}catch(e){return null}};
+const clearDraft=()=>{try{localStorage.removeItem(KEY)}catch(e){}};
+function pick(){
+  if(!admin){D=PUB||def();return}
+  const dr=readDraft();
+  D=(dr&&dr.data&&dr.base===BASE)?dr.data:(PUB?clone(PUB):def());
+}
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify({base:BASE,data:D}))}catch(e){toast('임시 저장 실패: 브라우저 저장공간을 확인하세요')};pubBar()};
 const pubData=()=>{const o=clone(D);delete o.pw;return o};
+const isDirty=()=>admin&&D&&(PUB?JSON.stringify(pubData())!==JSON.stringify(PUB):!!(readDraft()||{}).data);
 function pubBar(){
-  const dirty=admin&&LOCAL&&(!PUB||JSON.stringify(pubData())!==JSON.stringify(PUB));
-  $('#pubBar').classList.toggle('hide',!dirty);
-  $('#pubMsg').innerHTML='⚠️ <b>아직 직원들에게 공유되지 않은 변경사항이 있어요.</b> 내려받은 data.json을 GitHub에 올려야 반영돼요.';
+  $('#pubBar').classList.toggle('hide',!isDirty());
+  $('#pubMsg').innerHTML='⚠️ <b>아직 직원들에게 공유되지 않은 변경사항이 있어요.</b> 🚀 게시를 눌러야 모든 기기에 반영돼요.';
 }
 /* GitHub 게시 (저장소의 data.json을 직접 갱신) */
 const GH_KEY=KEY+'_gh';
 const ghGet=()=>{try{return JSON.parse(localStorage.getItem(GH_KEY))||{}}catch(e){return{}}};
 function ghDefaultRepo(){const m=location.hostname.match(/^(.+)\.github\.io$/),p=location.pathname.split('/')[1];return m&&p?`${m[1]}/${p}`:''}
+const ghUrl=repo=>`https://api.github.com/repos/${repo}/contents/data.json`;
+const ghHeaders=tok=>({Accept:'application/vnd.github+json',...(tok?{Authorization:'Bearer '+tok}:{})});
+const b64dec=s=>decodeURIComponent(escape(atob(s.replace(/\s/g,''))));
+/* GitHub에서 최신 data.json과 버전(sha)을 읽어옵니다. API를 우선 사용해 게시 직후에도 바로 최신입니다. */
+async function fetchRemote(){
+  const g=ghGet(),repo=g.repo||ghDefaultRepo();
+  if(repo){
+    try{
+      const r=await fetch(ghUrl(repo)+'?t='+Date.now(),{headers:ghHeaders(g.token),cache:'no-store'});
+      if(r.ok){const j=await r.json();PUB=JSON.parse(b64dec(j.content));BASE=j.sha;return true}
+      if(r.status===404){PUB=null;BASE=null;return true}
+    }catch(e){}
+  }
+  try{const r=await fetch('data.json?t='+Date.now(),{cache:'no-store'});if(r.ok){PUB=await r.json();BASE=undefined;return true}}catch(e){}
+  return false;
+}
+/* 최신 내용을 불러와 화면에 반영. force가 아니면 수정 중인 내용(미게시)은 건드리지 않습니다. */
+async function syncRemote(force){
+  const before=BASE;
+  if(!(await fetchRemote()))return false;
+  if(admin){
+    const dr=readDraft();
+    if(dr&&dr.data&&dr.base!==BASE){clearDraft();if(!force||dr)toast('다른 기기에서 게시된 최신 내용으로 불러왔어요')}
+  }
+  if(force||BASE!==before||!D){pick();init()}
+  pubBar();return true;
+}
 $('#btnPush').onclick=async()=>{
   if(!admin)return;
   const g=ghGet(),repo=g.repo||ghDefaultRepo();
   if(!g.token||!repo){toast('먼저 환경설정에서 게시 설정(토큰)을 입력하세요');$('#btnSet').click();return}
   const b=$('#btnPush');b.disabled=true;b.textContent='게시 중...';
-  const url=`https://api.github.com/repos/${repo}/contents/data.json`;
-  const H={Authorization:'Bearer '+g.token,Accept:'application/vnd.github+json'};
+  const url=ghUrl(repo),H=ghHeaders(g.token);
+  const authMsg=s=>s===401?'토큰이 올바르지 않거나 만료됐어요':s===403||s===404?'토큰 권한(Contents: Read and write)과 저장소 이름을 확인하세요':'오류('+s+')';
+  const CONFLICT='다른 기기에서 먼저 게시했어요. 🔄 최신 불러오기를 누른 뒤 다시 수정해 주세요';
   try{
-    let sha;const r0=await fetch(url,{headers:H,cache:'no-store'});
-    if(r0.ok)sha=(await r0.json()).sha;else if(r0.status!==404)throw new Error(r0.status===401?'토큰이 올바르지 않아요':r0.status===403?'토큰 권한이 부족해요':'저장소를 찾을 수 없어요('+r0.status+')');
+    /* 1) GitHub의 현재 버전 확인: 내가 수정을 시작한 버전과 다르면 (다른 기기가 게시한 것) 덮어쓰지 않고 중단 */
+    let sha=null;const r0=await fetch(url+'?t='+Date.now(),{headers:H,cache:'no-store'});
+    if(r0.ok)sha=(await r0.json()).sha;else if(r0.status!==404)throw new Error(authMsg(r0.status));
+    if(sha!==BASE)throw new Error(CONFLICT);
     const data=pubData(),text=JSON.stringify(data);
     const body={message:'근무표 업데이트 '+todayStr,content:btoa(unescape(encodeURIComponent(text))),...(sha?{sha}:{})};
     const r1=await fetch(url,{method:'PUT',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if(!r1.ok)throw new Error(r1.status===401?'토큰이 올바르지 않아요':r1.status===403||r1.status===404?'토큰 권한(Contents: Read and write)을 확인하세요':'업로드 실패('+r1.status+')');
-    PUB=data;pubBar();toast('게시 완료! 1~2분 뒤 직원들 화면에 반영돼요');
+    if(r1.status===409||r1.status===422)throw new Error(CONFLICT);
+    if(!r1.ok)throw new Error(authMsg(r1.status));
+    const res=await r1.json();
+    PUB=data;BASE=res.content.sha;clearDraft();pubBar();toast('게시 완료! 모든 기기에 반영돼요');
   }catch(e){toast('게시 실패: '+e.message)}
   b.disabled=false;b.textContent='🚀 직원들에게 게시';
 };
+async function manualSync(){
+  if(isDirty()&&!confirm('이 기기의 게시되지 않은 수정 내용은 버리고, 최신 내용을 불러올까요?'))return;
+  clearDraft();
+  const ok=await syncRemote(true);
+  toast(ok?'최신 내용을 불러왔어요':'불러오기 실패: 네트워크 또는 토큰을 확인하세요');
+}
+$('#btnSync').onclick=manualSync;
+/* 다른 기기에서 게시한 내용을 앱으로 돌아올 때 자동 반영 (수정 중이면 건드리지 않음) */
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible'||isDirty()||$$('.overlay.on').length)return;
+  syncRemote(false);
+});
 $('#btnPub').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(pubData())],{type:'application/json'}));a.download='data.json';a.click()};
 let admin=false, cur=new Date(); cur.setDate(1);
 let selStaff=null, editShift=null, shiftDate=null, leaveYear=new Date().getFullYear(), leaveStaff=null;
@@ -332,7 +385,7 @@ function applyAdmin(){
   pubBar();init();
 }
 $('#btnAuth').onclick=()=>{ if(admin){admin=false;applyAdmin();toast('로그아웃 되었습니다')} else needAdmin() };
-$('#aOk').onclick=()=>{ if($('#aPw').value===ADMIN_PW){admin=true;close('#mAuth');applyAdmin();toast('관리자 모드')} else toast('비밀번호가 틀렸어요') };
+$('#aOk').onclick=async()=>{ if($('#aPw').value===ADMIN_PW){admin=true;close('#mAuth');await fetchRemote();applyAdmin();toast('관리자 모드 (최신 내용 기준)')} else toast('비밀번호가 틀렸어요') };
 $('#aPw').onkeydown=e=>{if(e.key==='Enter')$('#aOk').click()};
 
 $$('.tab').forEach(t=>t.onclick=()=>{
@@ -515,12 +568,7 @@ $('#cSave').onclick=()=>{
   save();close('#mSet');init();toast('설정이 저장됐어요');
 };
 $('#bExp').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(pubData(),null,1)],{type:'application/json'}));a.download=`약국근무표_백업_${todayStr}.json`;a.click()};
-$('#bPub').onclick=()=>{
-  if(!PUB)return toast('게시된 data.json을 찾을 수 없어요');
-  if(!confirm('내 임시 수정본을 버리고 현재 게시된 내용으로 되돌릴까요?'))return;
-  LOCAL=null;try{localStorage.removeItem(KEY)}catch(e){}
-  close('#mSet');pick();init();pubBar();toast('게시본으로 되돌렸어요');
-};
+$('#bPub').onclick=()=>{close('#mSet');manualSync()};
 $('#bImp').onclick=()=>$('#bFile').click();
 $('#bFile').onchange=e=>{
   const f=e.target.files[0];if(!f)return;
@@ -532,10 +580,11 @@ $('#bFile').onchange=e=>{
 function init(){
   setTitle();renderStaff();renderCal();renderLeave();
 }
-/* 시작: 게시된 data.json을 읽어옵니다 (없으면 이 브라우저의 임시 저장본/빈 데이터) */
+/* 시작: GitHub의 최신 data.json을 읽어옵니다 */
 (async()=>{
-  try{const r=await fetch('data.json?t='+Date.now(),{cache:'no-store'});if(r.ok)PUB=await r.json()}catch(e){}
-  pick();$$('.admin').forEach(e=>e.classList.add('hide'));init();
+  $$('.admin').forEach(e=>e.classList.add('hide'));
+  await fetchRemote();
+  pick();init();
 })();
 </script>
 </body>
